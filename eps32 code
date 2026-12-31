@@ -1,0 +1,172 @@
+*/
+  MotorGuard v2 - ESP32 (38-pin) motor monitor
+  Board in Arduino IDE: ESP32 Dev Module | Serial Monitor: 115200 baud
+  Libraries: OneWire, DallasTemperature
+
+  Wiring (ESP32 pin labels):
+    G13  -> DS18B20 DATA (4.7k pull-up to 3V3)
+    G32  -> SW-420 DO
+    G34  -> ACS712 OUT via 10k/10k divider (junction)
+    G27  -> red LED   (via 220 ohm)
+    G26  -> green LED (via 220 ohm)
+    G25  -> BC547 base (via 1k) -> active buzzer
+*/
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// ---------------- Pins ----------------
+#define TEMP_PIN       13
+#define VIBRATION_PIN  32
+#define CURRENT_PIN    34
+#define RED_LED        27
+#define GREEN_LED      26
+#define BUZZER         25
+
+// ---------------- Limits: TUNE THESE ----------------
+const float TEMP_LIMIT_C    = 50.0;  // alarm above this motor temperature
+const float CURRENT_LIMIT_A = 0.9;   // set ~30% above normal running current
+const int   VIB_WINDOW_MS   = 1000;  // vibration counting window
+const int   VIB_LIMIT       = 40;    // pulses per window; set above normal running count
+const int   ALARM_CONFIRM   = 3;     // alarm must persist this many cycles (~1 s each)
+
+// ---------------- ACS712 5A + 10k/10k divider ----------------
+const float ACS_SENSITIVITY = 0.185; // V per A (5A version)
+const float DIVIDER_FACTOR  = 2.0;   // 10k + 10k
+
+OneWire oneWire(TEMP_PIN);
+DallasTemperature temperatureSensor(&oneWire);
+
+float zeroCurrentVoltage = 0;
+int alarmCount = 0;
+
+// ---------------- Helpers ----------------
+float readSensorVoltage() {
+  float total = 0;
+  for (int i = 0; i < 50; i++) {
+    total += analogReadMilliVolts(CURRENT_PIN);
+    delay(2);
+  }
+  return (total / 50.0) * DIVIDER_FACTOR / 1000.0;
+}
+
+void calibrateCurrentZero() {
+  float total = 0;
+  for (int i = 0; i < 20; i++) {
+    total += readSensorVoltage();
+  }
+  zeroCurrentVoltage = total / 20.0;
+  Serial.print("Zero current voltage (V): ");
+  Serial.println(zeroCurrentVoltage, 3);
+}
+
+float readCurrentA() {
+  return fabs((readSensorVoltage() - zeroCurrentVoltage) / ACS_SENSITIVITY);
+}
+
+int readVibrationCount() {
+  int count = 0;
+  int last = digitalRead(VIBRATION_PIN);
+  unsigned long start = millis();
+  while (millis() - start < VIB_WINDOW_MS) {
+    int now = digitalRead(VIBRATION_PIN);
+    if (now != last) {
+      count++;
+      last = now;
+    }
+    delay(1);
+  }
+  return count;
+}
+
+void bootSelfTest() {
+  Serial.println("Self-test: red LED, green LED, buzzer...");
+  digitalWrite(RED_LED, HIGH);   delay(500); digitalWrite(RED_LED, LOW);
+  digitalWrite(GREEN_LED, HIGH); delay(500); digitalWrite(GREEN_LED, LOW);
+  digitalWrite(BUZZER, HIGH);    delay(200); digitalWrite(BUZZER, LOW);
+}
+
+// ---------------- Setup ----------------
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(VIBRATION_PIN, INPUT);
+  pinMode(RED_LED, OUTPUT);
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(BUZZER, OUTPUT);
+
+  digitalWrite(RED_LED, LOW);
+  digitalWrite(GREEN_LED, LOW);
+  digitalWrite(BUZZER, LOW);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(CURRENT_PIN, ADC_11db);
+
+  temperatureSensor.begin();
+  temperatureSensor.setWaitForConversion(false);
+
+  Serial.println();
+  Serial.println("=== MotorGuard v2 ===");
+  bootSelfTest();
+
+  Serial.println("Calibrating current sensor (motor adapter must be UNPLUGGED)...");
+  delay(1000);
+  calibrateCurrentZero();
+
+  Serial.println("Ready. Plug in the motor adapter now.");
+  Serial.println("Send 'c' in Serial Monitor to recalibrate current (motor OFF).");
+}
+
+// ---------------- Loop (~1 s per cycle) ----------------
+void loop() {
+  if (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'c' || c == 'C') {
+      Serial.println("Recalibrating current sensor (motor must be OFF)...");
+      calibrateCurrentZero();
+    }
+  }
+
+  // Start temperature conversion, count vibration while it converts
+  temperatureSensor.requestTemperatures();
+  int vibCount = readVibrationCount();
+  float tempC = temperatureSensor.getTempCByIndex(0);
+  float currentA = readCurrentA();
+
+  bool sensorFault      = (tempC == DEVICE_DISCONNECTED_C);
+  bool temperatureAlarm = (!sensorFault && tempC > TEMP_LIMIT_C);
+  bool currentAlarm     = (currentA > CURRENT_LIMIT_A);
+  bool vibrationAlarm   = (vibCount > VIB_LIMIT);
+
+  bool condition = sensorFault || temperatureAlarm || currentAlarm || vibrationAlarm;
+
+  if (condition) {
+    if (alarmCount < 100) alarmCount++;
+  } else {
+    alarmCount = 0;
+  }
+  bool alarm = (alarmCount >= ALARM_CONFIRM);
+
+  digitalWrite(RED_LED,   alarm ? HIGH : LOW);
+  digitalWrite(GREEN_LED, alarm ? LOW  : HIGH);
+  digitalWrite(BUZZER,    alarm ? HIGH : LOW);
+
+  Serial.print("Temp: ");
+  if (sensorFault) Serial.print("NO SENSOR");
+  else { Serial.print(tempC, 1); Serial.print(" C"); }
+  Serial.print(" | Current: ");
+  Serial.print(currentA, 2);
+  Serial.print(" A | Vib: ");
+  Serial.print(vibCount);
+  Serial.print(" | Status: ");
+  if (!alarm) {
+    Serial.println("NORMAL");
+  } else {
+    Serial.print("WARNING [");
+    if (sensorFault)      Serial.print(" TEMP-SENSOR");
+    if (temperatureAlarm) Serial.print(" HIGH-TEMP");
+    if (currentAlarm)     Serial.print(" HIGH-CURRENT");
+    if (vibrationAlarm)   Serial.print(" HIGH-VIBRATION");
+    Serial.println(" ]");
+  }
+}
